@@ -287,22 +287,79 @@ def page_upload():
         <div style="margin-top:8px"><span class="sub">Skills:</span><br>{tags(p["skills"])}</div></div>""", unsafe_allow_html=True)
 
 
+JOB_PRESETS = {
+    "Senior ML Engineer": "Looking for a Senior Machine Learning Engineer.\n\nRequirements:\nPython\nMachine Learning\nDeep Learning\nTensorFlow\nKubernetes\nAWS\n\nExperience: 5 years",
+    "Data Scientist": "Looking for a Data Scientist.\n\nRequirements:\nPython\nMachine Learning\nSQL\nAWS\nTensorFlow\n\nExperience: 3 years",
+    "Data Analyst": "Looking for a Data Analyst.\n\nRequirements:\nSQL\nExcel\nPower BI\nTableau\n\nExperience: 2 years",
+    "Custom job description": "",
+}
+
+
 def page_candidates():
+    import html as _h
     head("Matching & Skill Analysis", "Candidate-job matching and skill-gap analysis", "Milestone 2", "g")
+    try:
+        from matching_engine import parse_job, rank_candidates
+    except Exception as e:
+        st.error(f"Matching engine could not be loaded: {e}")
+        return
+
+    st.markdown('<div class="card"><h3>📝 Job Description</h3></div>', unsafe_allow_html=True)
+    choice = st.selectbox("Job Position", list(JOB_PRESETS), key="job_choice")
+    jd = st.text_area("Job description (edit it or paste your own)", value=JOB_PRESETS[choice], height=170, key=f"jd_{choice}")
+    if not jd.strip():
+        st.info("Paste a job description to start matching.")
+        return
+    job = parse_job(jd, choice if choice != "Custom job description" else "Custom role")
+    if not job["skills"]:
+        st.warning("No known skills found in this job description. Add skills such as Python, SQL or AWS.")
+        return
+    exp_txt = f'{job["experience_years"]} years' if job["experience_years"] else "not specified"
+    st.markdown(f'<div class="card"><h3>🎯 Required skills (detected)</h3>{tags(_h.escape(s) for s in job["skills"])}'
+                f'<div class="sub" style="margin-top:8px">Experience: {exp_txt}</div></div>', unsafe_allow_html=True)
+
+    if not S.cands:
+        st.info("No candidates yet. Upload resumes in Resume Upload first, then come back here.")
+        return
+    ranked = rank_candidates(S.cands, job)
+
     left, right = st.columns(2)
     with left:
-        st.markdown('<div class="card"><h3>👥 Candidate Matching</h3></div>', unsafe_allow_html=True)
-        st.selectbox("Job Position", ["Senior Machine Learning Engineer", "Data Scientist"])
-        for n, d in CANDS.items():
-            color = "#22c55e" if d["m"] >= 90 else "#f59e0b"
-            st.markdown(f'<div class="card cand"><div><b>{n}</b><br>{tags(d["tags"])}</div><div class="ring" style="background:{color}">{d["m"]}%<small>Match</small></div></div>', unsafe_allow_html=True)
+        st.markdown('<div class="card"><h3>👥 Candidate Matching (ranked)</h3></div>', unsafe_allow_html=True)
+        for r in ranked:
+            sc = r["Match Score"]
+            color = "#22c55e" if sc >= 75 else "#f59e0b" if sc >= 55 else "#ef4444"
+            st.markdown(f'<div class="card cand"><div><b>{r["Rank"]}. {_h.escape(str(r["Candidate"]))}</b><br>'
+                        f'{tags(_h.escape(s) for s in r["Matched Skills"][:4])}'
+                        f'<div class="sub">{r["Verdict"]}</div></div>'
+                        f'<div class="ring" style="background:{color}">{sc:.0f}%<small>Match</small></div></div>', unsafe_allow_html=True)
     with right:
-        who = st.selectbox("Candidate", list(CANDS), key="gap_who")
-        d = CANDS[who]
-        bars = "".join(
-            f'<div class="sk"><div class="h"><b>{s}</b><span>{lvl} <span style="color:{"#ef4444" if req=="Required" else "#f59e0b"}">{req}</span></span></div>'
-            f'<div class="bar"><i style="width:{pct}%;background:{c}"></i></div></div>' for s, lvl, req, pct, c in d["gaps"])
-        st.markdown(f'<div class="card"><h3>📈 Skill Gap Analysis</h3>{bars}<div class="rec"><b>Recommendations</b><br>{d["rec"]}</div></div>', unsafe_allow_html=True)
+        i = st.selectbox("Candidate", list(range(len(ranked))), key="gap_who",
+                         format_func=lambda k: f'{ranked[k]["Rank"]}. {ranked[k]["Candidate"]}')
+        r = ranked[i]
+        bars = ""
+        for s in job["skills"]:
+            ok = s in r["Matched Skills"]
+            bars += (f'<div class="sk"><div class="h"><b>{_h.escape(s)}</b>'
+                     f'<span style="color:{"#22c55e" if ok else "#ef4444"}">{"Matched" if ok else "Missing"}</span></div>'
+                     f'<div class="bar"><i style="width:{100 if ok else 0}%;background:#22c55e"></i></div></div>')
+        if r["Missing Skills"]:
+            rec = "<br>".join(f"{_h.escape(s)}: {_h.escape(c)}" for s, c in r["Recommendations"].items())
+        else:
+            rec = "No skill gaps - all required skills are matched."
+        scores = (f'<div class="kv"><div><span>Skill match:</span> {r["Skill Score"]:.0f}%</div>'
+                  f'<div><span>Semantic match:</span> {r["Semantic Score"]:.0f}%</div>'
+                  f'<div><span>Experience:</span> {r["Experience Score"]:.0f}%</div>'
+                  f'<div><span>Education:</span> {r["Education Score"]:.0f}%</div></div><br>')
+        st.markdown(f'<div class="card"><h3>📈 Skill Gap Analysis - {_h.escape(str(r["Candidate"]))}</h3>{scores}{bars}'
+                    f'<div class="rec"><b>Recommendations</b><br>{rec}</div></div>', unsafe_allow_html=True)
+
+    with st.expander("📋 Skill gap report - all candidates"):
+        st.table({"Rank": [x["Rank"] for x in ranked],
+                  "Candidate": [x["Candidate"] for x in ranked],
+                  "Match Score": [f'{x["Match Score"]:.0f}%' for x in ranked],
+                  "Missing Skills": [", ".join(x["Missing Skills"]) or "None" for x in ranked],
+                  "Verdict": [x["Verdict"] for x in ranked]})
 
 
 def page_interview():
