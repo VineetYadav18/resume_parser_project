@@ -50,9 +50,9 @@ ROLES = {
     "candidate": dict(label="Candidate", title="Candidate sign in", desc="Upload your resume and attend AI screening.",
                       nav=["Dashboard", "Resume Upload", "Settings"]),
     "recruiter": dict(label="Recruiter", title="Recruiter sign in", desc="Rank candidates, review skill gaps and run interviews.",
-                      nav=["Dashboard", "Resume Upload", "Candidates", "Settings"]),
+                      nav=["Dashboard", "Resume Upload", "Candidates", "Job Postings", "Settings"]),
     "admin": dict(label="Admin", title="Admin sign in", desc="View hiring analytics, approve candidates and manage reports.",
-                  nav=["Dashboard", "Candidates", "Settings"]),
+                  nav=["Dashboard", "Candidates", "Job Postings", "Settings"]),
 }
 ICON = {"Dashboard": "▦", "Resume Upload": "📄", "Candidates": "👥", "Job Postings": "💼",
         "Analytics": "📊", "Interview Assistant": "💬", "Settings": "⚙"}
@@ -115,6 +115,25 @@ def persist():
 
 
 S.setdefault("cands", load_cands())
+
+
+def load_jobs():
+    try:
+        with open("jobs.json", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return []
+
+
+def persist_jobs():
+    try:
+        with open("jobs.json", "w", encoding="utf-8") as fh:
+            json.dump(S.jobs, fh, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+S.setdefault("jobs", load_jobs())
 
 
 def db_save(c):
@@ -305,8 +324,15 @@ def page_candidates():
         return
 
     st.markdown('<div class="card"><h3>📝 Job Description</h3></div>', unsafe_allow_html=True)
-    choice = st.selectbox("Job Position", list(JOB_PRESETS), key="job_choice")
-    jd = st.text_area("Job description (edit it or paste your own)", value=JOB_PRESETS[choice], height=170, key=f"jd_{choice}")
+    import zlib
+    jobs = {j["title"]: j["description"] for j in S.jobs}
+    for k, v in JOB_PRESETS.items():
+        jobs.setdefault(k, v)
+    if S.get("job_choice") not in jobs:
+        S.pop("job_choice", None)
+    choice = st.selectbox("Job Position", list(jobs), key="job_choice")
+    jd = st.text_area("Job description (edit it or paste your own)", value=jobs[choice], height=170,
+                      key=f"jd_{choice}_{zlib.crc32(jobs[choice].encode('utf-8'))}")
     if not jd.strip():
         st.info("Paste a job description to start matching.")
         return
@@ -387,10 +413,58 @@ def page_interview():
 
 
 def page_jobs():
-    head("Job Postings", "Manage open roles and upload job descriptions")
-    st.table({"Role": ["Senior ML Engineer", "Senior Data Scientist", "Data Analyst"],
-              "Required skills": ["Python, TensorFlow, Kubernetes", "Python, SQL, TensorFlow", "SQL, Power BI, Tableau"],
-              "Experience": ["5+ years", "3+ years", "2+ years"], "Applicants": [86, 64, 47]})
+    import datetime
+    import html as _h
+    head("Job Postings", "Post new roles and manage open positions", "Milestone 2", "g")
+    try:
+        from matching_engine import parse_job
+    except Exception as e:
+        st.error(f"Matching engine could not be loaded: {e}")
+        return
+
+    st.markdown('<div class="card"><h3>➕ Post a new job</h3></div>', unsafe_allow_html=True)
+    with st.form("job_form", clear_on_submit=True):
+        title = st.text_input("Job title", placeholder="e.g. Senior ML Engineer")
+        loc = st.text_input("Location", placeholder="e.g. Bangalore / Remote")
+        desc = st.text_area("Job description", height=170,
+                            placeholder="Paste the job description. Mention skills such as Python, SQL, AWS and experience such as 3 years.")
+        submitted = st.form_submit_button("Post job")
+    if submitted:
+        if not title.strip() or not desc.strip():
+            st.error("Enter a job title and a job description.")
+        elif any(j["title"].lower() == title.strip().lower() for j in S.jobs):
+            st.error("A job with this title is already posted. Use a different title or delete the old one.")
+        else:
+            jb = parse_job(desc, title.strip())
+            S.jobs.insert(0, dict(title=title.strip(), location=loc.strip() or "-", description=desc.strip(),
+                                  skills=jb["skills"], experience=jb["experience_years"],
+                                  posted_by=S.user["email"], role=S.user["role"],
+                                  date=datetime.date.today().isoformat()))
+            persist_jobs()
+            st.success(f'Job "{title.strip()}" posted.')
+            if not jb["skills"]:
+                st.warning("No known skills were detected in this description, so matching will be weak. Mention skills such as Python, SQL or AWS.")
+
+    st.markdown(f'<div class="card" style="margin-bottom:0"><h3 style="font-size:16px;margin:0">Open positions ({len(S.jobs)})</h3></div>', unsafe_allow_html=True)
+    if not S.jobs:
+        st.info("No jobs posted yet. Use the form above to post the first job.")
+        return
+    for i, j in enumerate(list(S.jobs)):
+        who = _h.escape(str(j.get("posted_by", "-")).split("@")[0].title())
+        exp = f'{j.get("experience")} years' if j.get("experience") else "not specified"
+        st.markdown(f'<div class="card"><b style="font-size:15px">{_h.escape(j["title"])}</b>'
+                    f'<div class="sub">{_h.escape(str(j.get("location", "-")))} · Posted by {who} ({_h.escape(str(j.get("role", "-")).title())}) · {_h.escape(str(j.get("date", "-")))}</div>'
+                    f'<div style="margin-top:8px">{tags(_h.escape(x) for x in j.get("skills", [])) or "<span class=sub>No skills detected</span>"}</div>'
+                    f'<div class="sub" style="margin-top:6px">Experience: {exp}</div></div>', unsafe_allow_html=True)
+        c1, c2, _ = st.columns([1.3, 1, 3])
+        if c1.button("🎯 View matches", key=f"jobmatch_{i}"):
+            S.job_choice = j["title"]
+            S.page = "Candidates"
+            st.rerun()
+        if c2.button("🗑 Delete", key=f"jobdel_{i}"):
+            S.jobs.pop(i)
+            persist_jobs()
+            st.rerun()
 
 
 def page_analytics():
