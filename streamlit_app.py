@@ -6,6 +6,11 @@ import tempfile
 
 import streamlit as st
 
+try:
+    import interview_assistant as ia
+except Exception:
+    ia = None
+
 st.set_page_config(page_title="Recruitment Copilot", page_icon="🧑‍💼", layout="wide")
 
 CSS = """
@@ -48,11 +53,11 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 ROLES = {
     "candidate": dict(label="Candidate", title="Candidate sign in", desc="Upload your resume and attend AI screening.",
-                      nav=["Dashboard", "Resume Upload", "Settings"]),
+                      nav=["Dashboard", "Resume Upload", "Interview Assistant", "Settings"]),
     "recruiter": dict(label="Recruiter", title="Recruiter sign in", desc="Rank candidates, review skill gaps and run interviews.",
-                      nav=["Dashboard", "Resume Upload", "Candidates", "Job Postings", "Settings"]),
+                      nav=["Dashboard", "Resume Upload", "Candidates", "Job Postings", "Interview Assistant", "Settings"]),
     "admin": dict(label="Admin", title="Admin sign in", desc="View hiring analytics, approve candidates and manage reports.",
-                  nav=["Dashboard", "Candidates", "Job Postings", "Settings"]),
+                  nav=["Dashboard", "Candidates", "Job Postings", "Interview Assistant", "Settings"]),
 }
 ICON = {"Dashboard": "▦", "Resume Upload": "📄", "Candidates": "👥", "Job Postings": "💼",
         "Analytics": "📊", "Interview Assistant": "💬", "Settings": "⚙"}
@@ -134,6 +139,8 @@ def persist_jobs():
 
 
 S.setdefault("jobs", load_jobs())
+S.setdefault("ats", ia.ats_load() if ia else {})
+S.setdefault("interview", None)
 
 
 def db_save(c):
@@ -388,28 +395,201 @@ def page_candidates():
                   "Verdict": [x["Verdict"] for x in ranked]})
 
 
+def _job_options():
+    opts = {}
+    for j in S.jobs:
+        opts[j["title"]] = dict(skills=j.get("skills", []), experience=j.get("experience", 0), role=None)
+    for k, v in ia.ROLE_PRESETS.items():
+        opts.setdefault(k, dict(skills=v["skills"], experience=v["experience"], role=k))
+    return opts
+
+
+def _ats_event(event, rec):
+    url = (S.get("ats_hook") or "").strip()
+    if url:
+        ia.push_webhook(url, {"event": event, "candidate": rec})
+
+
+def _tab_questions(opts):
+    import html as _h
+    c1, c2 = st.columns(2)
+    job = c1.selectbox("Job Position", list(opts), key="iq_job")
+    types = c2.multiselect("Question Type", list(ia.TYPES), default=list(ia.TYPES), key="iq_types")
+    n = st.slider("Number of questions", 4, 15, 8, key="iq_n")
+    if st.button("🔄 Generate new questions", key="iq_gen"):
+        S.iq_seed = (S.get("iq_seed") or 0) + 1
+    if not types:
+        st.info("Choose at least one question type.")
+        return
+    o = opts[job]
+    qs = ia.generate_questions(o["skills"], o["role"], o["experience"], n, tuple(types), seed=S.get("iq_seed") or 0)
+    items = "".join(f'<div class="q"><i>{i + 1}</i><div>{_h.escape(q["question"])}'
+                    f'<small>{q["category"]} • {_h.escape(q["skill"])} • {q["difficulty"]} • {q["minutes"]}</small></div></div>'
+                    for i, q in enumerate(qs))
+    st.markdown(f'<div class="card"><h3>📋 Interview Questions - {_h.escape(job)}</h3>{items}</div>', unsafe_allow_html=True)
+    st.download_button("⬇ Download these questions (.txt)", ia.questions_to_text(job, qs),
+                       file_name="interview_questions.txt", key="iq_dl")
+    with st.expander("📚 Questions for all job roles"):
+        allq = ia.generate_for_all_roles(6, S.get("iq_seed") or 0)
+        st.table({"Role": list(allq),
+                  "Questions": [len(v) for v in allq.values()],
+                  "Technical": [sum(q["category"] == "Technical" for q in v) for v in allq.values()],
+                  "Scenario": [sum(q["category"] == "Scenario" for q in v) for v in allq.values()],
+                  "Behavioral": [sum(q["category"] == "Behavioral" for q in v) for v in allq.values()]})
+        for role_name, v in allq.items():
+            st.markdown(f"**{role_name}**")
+            st.markdown("\n".join(f"{i + 1}. {q['question']}" for i, q in enumerate(v)))
+        st.download_button("⬇ Download all roles (.txt)", ia.all_roles_text(6, S.get("iq_seed") or 0),
+                           file_name="interview_questions_all_roles.txt", key="iq_dl_all")
+
+
+def _tab_simulation(opts, role):
+    import html as _h
+    import time
+    sess = S.get("interview")
+    if not sess:
+        st.markdown('<div class="card"><h3>🎙 AI Interview Simulation</h3>'
+                    '<p class="sub">The AI interviewer asks questions one by one, scores each answer and gives feedback.</p></div>',
+                    unsafe_allow_html=True)
+        if role == "candidate":
+            name = str(S.user["email"]).split("@")[0].title()
+            email = S.user["email"]
+            st.write(f"Candidate: **{name}**")
+        else:
+            if not S.cands:
+                st.info("No candidates yet. Upload resumes in Resume Upload first.")
+                return
+            idx = st.selectbox("Candidate", list(range(len(S.cands))), key="sim_cand",
+                               format_func=lambda i: f'{S.cands[i]["name"]} ({S.cands[i]["email"]})')
+            name, email = S.cands[idx]["name"], S.cands[idx]["email"]
+        job = st.selectbox("Job Position", list(opts), key="sim_job")
+        n = st.slider("Number of questions", 3, 10, 5, key="sim_n")
+        if st.button("▶ Start interview", key="sim_start"):
+            o = opts[job]
+            qs = ia.generate_questions(o["skills"], o["role"], o["experience"], n, ia.TYPES, seed=int(time.time()) % 1000)
+            S.interview = ia.new_session(name, email, job, qs)
+            rec = ia.ats_upsert(S.ats, name, email, job, stage="Interview", by=S.user["email"], note="AI interview started")
+            ia.ats_save(S.ats)
+            _ats_event("interview_started", rec)
+            st.rerun()
+        return
+
+    msgs = "".join(f'<div class="m {k}">{_h.escape(t)}</div>' for k, t in sess["log"])
+    status = "Completed" if sess["done"] else "Active session"
+    st.markdown(f'<div class="card"><h3>🎙 AI Interview Simulation</h3><p class="sub">Candidate: {_h.escape(str(sess["candidate"]))} · {_h.escape(sess["job_title"])} '
+                f'<span style="color:#22c55e;float:right">● {status}</span></p><div class="chat">{msgs}</div></div>', unsafe_allow_html=True)
+    st.progress(min(1.0, sess["idx"] / len(sess["questions"])))
+
+    if not sess["done"]:
+        with st.form("ans_form", clear_on_submit=True):
+            ans = st.text_area("Your answer", height=140, placeholder="Type your answer here...")
+            sent = st.form_submit_button("Submit answer")
+        if sent:
+            if not ans.strip():
+                st.warning("Type an answer first.")
+            else:
+                ia.submit_answer(sess, ans.strip())
+                if sess["done"]:
+                    rep = ia.final_report(sess)
+                    rec = ia.ats_set_interview(S.ats, sess["email"], sess["job_title"], rep["overall"],
+                                               rep["recommendation"], sess["candidate"])
+                    ia.ats_save(S.ats)
+                    _ats_event("interview_completed", rec)
+                st.rerun()
+        return
+
+    rep = ia.final_report(sess)
+    color = "#22c55e" if rep["overall"] >= 75 else "#f59e0b" if rep["overall"] >= 55 else "#ef4444"
+    cats = "".join(f'<div><span>{_h.escape(k)}:</span> {v:.0f}%</div>' for k, v in rep["by_category"].items())
+    st.markdown(f'<div class="card cand"><div><b>Interview report</b><div class="sub">{_h.escape(rep["recommendation"])}</div>'
+                f'<div class="kv" style="margin-top:8px">{cats}</div></div>'
+                f'<div class="ring" style="background:{color}">{rep["overall"]:.0f}%<small>Score</small></div></div>', unsafe_allow_html=True)
+    if rep["strengths"]:
+        st.success("Strong in: " + ", ".join(rep["strengths"]))
+    if rep["weak"]:
+        st.warning("Needs improvement: " + ", ".join(rep["weak"]))
+    with st.expander("Question-wise scores"):
+        st.table({"#": list(range(1, len(sess["answers"]) + 1)),
+                  "Type": [a["category"] for a in sess["answers"]],
+                  "Skill": [a["skill"] for a in sess["answers"]],
+                  "Score": [a["score"] for a in sess["answers"]]})
+    st.caption("Saved to the ATS pipeline.")
+    if st.button("🔁 Start a new interview", key="sim_new"):
+        S.interview = None
+        st.rerun()
+
+
+def _tab_ats(opts):
+    import html as _h
+    st.markdown('<div class="card"><h3>📌 ATS Pipeline</h3>'
+                '<p class="sub">Track every candidate from Applied to Hired. Interview results sync here automatically.</p></div>',
+                unsafe_allow_html=True)
+    with st.expander("🔗 Connect an external ATS (optional webhook)"):
+        url = st.text_input("Webhook URL (public https only)", key="ats_hook", placeholder="https://example.com/ats/webhook")
+        if st.button("Send test event", key="ats_test"):
+            ok, msg = ia.push_webhook(url, {"event": "test", "source": "Recruitment Copilot"})
+            (st.success if ok else st.error)(msg)
+        st.caption("Stage changes and interview results are posted to this URL as JSON. The URL is not saved after you close the app.")
+
+    if S.cands:
+        job = st.selectbox("Add matched candidates for job", list(opts), key="ats_job")
+        if st.button("➕ Add candidates to pipeline", key="ats_add"):
+            from matching_engine import evaluate_candidate
+            o = opts[job]
+            jd = dict(title=job, skills=o["skills"], experience_years=o["experience"])
+            for c in S.cands:
+                r = evaluate_candidate(c, jd)
+                ia.ats_upsert(S.ats, c["name"], c["email"], job, match_score=r["Match Score"], by=S.user["email"])
+            ia.ats_save(S.ats)
+            st.success(f'{len(S.cands)} candidates are in the pipeline for "{job}".')
+    else:
+        st.info("Upload resumes first, then add candidates to the pipeline.")
+
+    pipe = ia.ats_pipeline(S.ats)
+    st.markdown(f'<div class="card">{tags(f"{s}: {len(v)}" for s, v in pipe.items())}</div>', unsafe_allow_html=True)
+    if not S.ats:
+        st.info("The pipeline is empty.")
+        return
+    f1, f2 = st.columns(2)
+    stage_f = f1.selectbox("Stage", ["All"] + ia.STAGES, key="ats_f_stage")
+    jobs_f = f2.selectbox("Job", ["All"] + sorted({r["job"] for r in S.ats.values()}), key="ats_f_job")
+    recs = [r for r in S.ats.values() if (stage_f == "All" or r["stage"] == stage_f) and (jobs_f == "All" or r["job"] == jobs_f)]
+    recs.sort(key=lambda r: r.get("match_score") or 0, reverse=True)
+    for n_, r in enumerate(recs):
+        ms = f'{r["match_score"]:.0f}%' if r.get("match_score") is not None else "-"
+        its = f'{r["interview_score"]:.0f}%' if r.get("interview_score") is not None else "-"
+        last = r["history"][-1]
+        st.markdown(f'<div class="card"><b>{_h.escape(str(r["name"]))}</b> <span class="pill">{r["stage"]}</span>'
+                    f'<div class="sub">{_h.escape(str(r["job"]))} · {_h.escape(str(r["email"]))}</div>'
+                    f'<div class="kv" style="margin-top:6px"><div><span>Match:</span> {ms}</div><div><span>Interview:</span> {its}</div></div>'
+                    f'<div class="sub" style="margin-top:4px">{_h.escape(str(r.get("recommendation") or ""))}</div>'
+                    f'<div class="sub">Last: {_h.escape(str(last["note"]))} ({_h.escape(str(last["at"]))})</div></div>', unsafe_allow_html=True)
+        a, b = st.columns([2, 1])
+        new = a.selectbox("Move to", ia.STAGES, index=ia.STAGES.index(r["stage"]), key=f"ats_mv_{n_}", label_visibility="collapsed")
+        if b.button("Update", key=f"ats_up_{n_}") and new != r["stage"]:
+            ia.ats_move(S.ats, r["key"], new, by=S.user["email"])
+            ia.ats_save(S.ats)
+            _ats_event("stage_changed", S.ats[r["key"]])
+            st.rerun()
+    st.download_button("⬇ Export pipeline (CSV)", ia.ats_to_csv(S.ats), file_name="ats_pipeline.csv", mime="text/csv", key="ats_csv")
+
+
 def page_interview():
     head("Interview Assistance & ATS Integration", "Generate interview questions, simulate interviews, and manage candidates", "Milestone 3", "o")
-    left, right = st.columns(2)
-    qs = [("Describe a machine learning project where you had to optimize model performance. What techniques did you use and what was the outcome?", "Technical • Experience-based • 3-5 min response"),
-          ("How would you approach deploying a machine learning model in a production environment? What considerations would you take into account?", "Technical • Scenario-based • 4-6 min response"),
-          ("Tell me about a time when you had to explain complex technical concepts to non-technical stakeholders. How did you ensure they understood?", "Behavioral • Communication • 2-4 min response")]
-    with left:
-        a, b = st.columns(2)
-        a.selectbox("Job Position", ["Senior ML Engineer"])
-        b.selectbox("Question Type", ["Technical Skills", "Behavioral"])
-        items = "".join(f'<div class="q"><i>{i+1}</i><div>{q}<small>{m}</small></div></div>' for i, (q, m) in enumerate(qs))
-        st.markdown(f'<div class="card"><h3>📋 Interview Question Generator</h3>{items}</div>', unsafe_allow_html=True)
-    with right:
-        msgs = "".join(f'<div class="m {k}">{t}</div>' for k, t in S.chat)
-        st.markdown(f'<div class="card"><h3>🎙 AI Interview Simulation</h3><p class="sub">Candidate: Sarah Johnson <span style="color:#22c55e;float:right">● Active Session</span></p><div class="chat">{msgs}</div></div>', unsafe_allow_html=True)
-        with st.form("chat_form", clear_on_submit=True):
-            txt = st.text_input("Type your response...", label_visibility="collapsed", placeholder="Type your response...")
-            if st.form_submit_button("Send") and txt.strip():
-                S.chat += [("u", txt.strip()), ("a", "Thanks. Can you give a specific example, including the metrics you used to measure success?")]
-                st.rerun()
-        st.markdown('<div class="card"><b>ATS Integration</b> <span style="color:#22c55e;float:right;font-size:12px">● Connected</span>'
-                    '<div class="ats"><div><b>Sarah Johnson</b><br>Interview in progress</div><div><b>Michael Chen</b><br>Scheduled for tomorrow</div></div></div>', unsafe_allow_html=True)
+    if ia is None:
+        st.error("interview_assistant.py is missing. Upload it to the GitHub repo.")
+        return
+    role = S.user["role"]
+    names = ["📋 Questions", "🎙 AI Interview"] + (["📌 ATS"] if role != "candidate" else [])
+    tabs = st.tabs(names)
+    opts = _job_options()
+    with tabs[0]:
+        _tab_questions(opts)
+    with tabs[1]:
+        _tab_simulation(opts, role)
+    if role != "candidate":
+        with tabs[2]:
+            _tab_ats(opts)
 
 
 def page_jobs():
